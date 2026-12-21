@@ -95,6 +95,8 @@ def claude_home(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> path
     fake = tmp_path / "fake_claude"
     fake.write_text(FAKE_CLAUDE)
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path / "agy"))
     monkeypatch.setenv("WEBTREE_CLAUDE_DIR", str(home))
     monkeypatch.setenv("WEBTREE_HOME", str(tmp_path / "webtree_data"))
     monkeypatch.setenv("WEBTREE_CLAUDE_BIN", str(fake))

@@ -66,6 +66,8 @@ def planet_label(item: dict, signals: dict, busy: str | None) -> text.Text:
         label.append(f" {item.get('context_pct', 0):.0f}% ", style="dim")
     else:
         label.append("● ", style=color)
+    if item.get("session"):
+        label.append(f"[{item['session'].get('provider', 'claude')}] ", style="dim")
     label.append(node_title(item))
     if item.get("badge"):
         label.append(" [J]", style="bold color(9)")
@@ -109,7 +111,7 @@ def bin_label(entry: dict) -> text.Text:
     """Row label for a binned session."""
     label = text.Text(TIER_MARKERS.get(entry.get("tier", 1), "●"), style="dim")
     label.append(f" {entry.get('context_pct', 0):.0f}% ", style="dim")
-    label.append(entry["title"])
+    label.append(f"[{entry.get('provider', 'claude')}] {entry['title']}")
     label.append(f"  {short_time(entry['created'])[5:]}", style="dim")
     return label
 
@@ -355,6 +357,10 @@ class WebTreeApp(app.App[None]):
         binding.Binding("B", "toggle_bin", "Bin pane"),
         binding.Binding("T", "tree_only", "Tree only"),
         binding.Binding("R", "refresh", "Refresh"),
+        binding.Binding("P", "provider_filter", "Provider"),
+        binding.Binding("H", "subagents", "Subagents"),
+        binding.Binding("V", "repositories", "Repositories"),
+        binding.Binding("F", "diagnostics", "Diagnostics"),
         binding.Binding("escape", "cancel", "Cancel", show=False),
         binding.Binding("q", "quit", "Quit"),
     ]
@@ -377,6 +383,8 @@ class WebTreeApp(app.App[None]):
         self._busy: dict[str, str] = {}
         self._reviews_running = 0
         self._filter = ""
+        self._provider = "all"
+        self._hide_subagents = True
         self._pending: Pending | None = None
         self._sun_cache: dict | None = None
         self._open_cache: dict[str, str] = {}
@@ -418,13 +426,8 @@ class WebTreeApp(app.App[None]):
 
     # ----- loading and rendering -----
 
-    def _projects_stamp(self) -> tuple:
-        projects = self.wt.cfg.projects_dir
-        try:
-            entries = [(e.name, e.stat().st_mtime) for e in os.scandir(projects) if e.is_dir()]
-            return (projects.stat().st_mtime, tuple(sorted(entries)))
-        except OSError:
-            return ()
+    def _projects_stamp(self) -> str:
+        return self.wt.index.stamp()
 
     def _poll(self) -> None:
         stamp = (self.wt.store.mtime(), self._projects_stamp())
@@ -536,7 +539,7 @@ class WebTreeApp(app.App[None]):
         previous = None
         if bin_list.highlighted is not None and bin_list.option_count:
             previous = bin_list.get_option_at_index(bin_list.highlighted).id
-        entries = self.data["bin"]
+        entries = [e for e in self.data["bin"] if (not self._hide_subagents or not e.get("is_subagent")) and (self._provider == "all" or e.get("provider") == self._provider)]
         if self._filter:
             needle = self._filter.casefold()
             entries = [e for e in entries if needle in (e["title"] + " " + e["session_id"]).casefold()]
@@ -638,6 +641,9 @@ class WebTreeApp(app.App[None]):
             rows.append(("Attached to", "whole group: " + " + ".join(self._title_of(m) for m in members)))
         rows.append(("Created", short_time(item.get("created", ""))))
         if session:
+            rows.append(("Provider", session.get("provider", "claude")))
+            rows.append(("Status", session.get("status", "idle")))
+            rows.append(("Subagents", str(session.get("subagent_count", 0))))
             rows.append(("CWD", session["cwd"] or "-"))
             rows.append(("Branch", session["git_branch"] or "-"))
             rows.append(("Model", session["model"] or "-"))
@@ -743,7 +749,11 @@ class WebTreeApp(app.App[None]):
         if entry is None:
             return console.Group(text.Text(""))
         rows: list[tuple[str, text.Text | str]] = [
-            ("Project", entry["project"]),
+            ("Repository", entry.get("repo_root") or entry["project"]),
+            ("Provider", entry.get("provider", "claude")),
+            ("Status", entry.get("status", "idle")),
+            ("Resume", entry.get("resume_command", "")),
+            ("Subagents", str(entry.get("subagent_count", 0))),
             ("Created", short_time(entry["created"])),
             ("Tokens", f"{entry['lifetime_tokens']:,} lifetime"),
             ("Transcript", human_size(entry["file_size"])),
@@ -879,10 +889,10 @@ class WebTreeApp(app.App[None]):
         self.push_screen(TextModal(title, prompt, hint))
 
     def resume_command(self, key: Key) -> str | None:
-        """`claude --resume <id>` for a planet row, else None."""
+        """Provider resume command for a planet row, else None."""
         kind, ref = key
         session_id = self.data["nodes"].get(ref, {}).get("session_id") if kind == "node" else None
-        return f"{self.wt.cfg.claude_bin} --resume {session_id}" if session_id else None
+        return self.wt.session(session_id).resume_command if session_id else None
 
     def copy_resume(self, key: Key) -> None:
         command = self.resume_command(key)
@@ -956,6 +966,59 @@ class WebTreeApp(app.App[None]):
             self.tree.focus()
         elif self.focused is self.bin_list:
             self.tree.focus()
+
+    def action_provider_filter(self) -> None:
+        def chosen(provider):
+            if provider:
+                self._provider = provider
+                self._rebuild_bin()
+        self.push_screen(ChoiceModal("Filter provider", [("all", "All"), ("claude", "Claude"), ("codex", "Codex"), ("antigravity", "AGY")], self._provider), chosen)
+
+    def action_subagents(self) -> None:
+        self._hide_subagents = not self._hide_subagents
+        self._rebuild_bin()
+        self.notify("Subagents hidden" if self._hide_subagents else "Subagents shown")
+
+    def action_diagnostics(self) -> None:
+        lines = []
+        for provider, info in self.data.get("diagnostics", {}).items():
+            lines.append(f"{provider}: {info['sessions']} sessions, {len(info['errors'])} parser warnings")
+            lines.extend(info['errors'])
+        self.push_screen(TextModal("Provider diagnostics", "\n".join(lines)))
+
+    def action_repositories(self) -> None:
+        entries = []
+        for repo in self.data.get("repositories", []):
+            for session in repo["sessions"]:
+                if self._provider != "all" and session["provider"] != self._provider:
+                    continue
+                if self._hide_subagents and session["is_subagent"]:
+                    continue
+                entries.append((session["session_id"], text.Text(f"{repo['repo_root']} · {session['provider']} · {session['title']} · {session['git_branch']} · {session['status']}")))
+        def selected(session_id):
+            if session_id:
+                self._conversation_details(session_id)
+        self.push_screen(ChoiceModal("Repository conversations", entries), selected)
+
+    def _conversation_details(self, session_id):
+        session = self.wt.session(session_id)
+        children = [s for s in self.wt.list_sessions().values() if s.parent_session_id == session_id]
+        options = [("transcript", "Preview transcript")]
+        if session.resume_command:
+            options.append(("resume", "Copy resume command"))
+        options.extend((f"child:{s.session_id}", f"Subagent: {s.title}") for s in children)
+        options.extend((f"artifact:{p}", f"Artifact: {p}") for p in session.artifact_paths)
+        def selected(choice):
+            if choice == "resume":
+                self._deliver("Resume command", session.resume_command)
+            elif choice == "transcript":
+                self.push_screen(TextModal(session.title, self.wt.index.load_transcript(session)))
+            elif choice and choice.startswith("child:"):
+                self._conversation_details(choice[6:])
+            elif choice and choice.startswith("artifact:"):
+                from pathlib import Path
+                self.push_screen(TextModal(session.title, Path(choice[9:]).read_text(errors="replace")))
+        self.push_screen(ChoiceModal(session.title, options), selected)
 
     def action_refresh(self) -> None:
         self.reload()

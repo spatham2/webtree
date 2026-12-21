@@ -1208,7 +1208,7 @@
   function copyResume(id) {
     const n = nodes()[id];
     if (!n || !n.session_id) return toast('Only planets have a session to resume');
-    copyText(`claude --resume ${n.session_id}`);
+    if (n.session && n.session.resume_command) copyText(n.session.resume_command);
   }
 
   canvas.addEventListener('dblclick', (e) => {
@@ -1500,6 +1500,8 @@
         ['Parent', nodeLink(n.parent)],
         ['Created', fmtDate(n.created)],
         ['Project', shortProject(n.project)],
+        ['Provider', providerNames[s.provider] || 'Claude'],
+        ['Status', s.status || 'idle'],
         ['Cwd', s.cwd],
         ['Branch', s.git_branch],
         ['Model', s.model],
@@ -2121,7 +2123,8 @@
       n.group ? h('span', { class: 'gb' }, '┃') : null,
       h('span', { class: 'g', style: `color:${col}` }, sig.planet_size === false ? '●' : TIER_GLYPH[n.tier] || '●'),
       sig.planet_size === false ? ' ' : h('span', { class: 'pct' }, ` ${Math.round(n.context_pct || 0)}% `),
-      titleOf(row.id),
+      n.session ? h('span', { class: 'provider-badge' }, providerNames[n.session.provider]) : null,
+      ' ', titleOf(row.id),
       n.badge ? h('span', { style: 'color:var(--c8)' }, ' [J]') : null,
       n.sun_drift ? h('span', { style: 'color:var(--c10)' }, ' Δhead') : null,
     ];
@@ -2174,20 +2177,82 @@
     wrap.scrollTop = scroll;
   }
 
+  const providerNames = { claude: 'Claude', codex: 'Codex', antigravity: 'AGY' };
+  let providerFilter = 'all';
+  const showSession = (b) => (providerFilter === 'all' || b.provider === providerFilter) &&
+    (!$('#hide-subagents').checked || !b.is_subagent);
+  function renderProviderFilters() {
+    $('#provider-filters').replaceChildren(...Object.entries({ all: 'All', ...providerNames }).map(([key, label]) =>
+      h('button', { class: key === providerFilter ? 'active' : '', onclick: () => {
+        providerFilter = key; renderProviderFilters(); renderBin();
+      } }, label)));
+  }
+  renderProviderFilters();
+  $('#hide-subagents').addEventListener('change', renderBin);
+
+  async function previewConversation(b) {
+    try {
+      const tr = await api('GET', `/api/sessions/${enc(b.session_id)}/transcript`);
+      openModal(h('h2', null, b.title), h('pre', null, tr.text), h('button', { onclick: closeModal }, 'Close'));
+    } catch (e) { toast(e.message); }
+  }
+
+  function conversationRow(b, children, seen = new Set()) {
+    if (seen.has(b.session_id)) return null;
+    const next = new Set([...seen, b.session_id]);
+    const nested = children.filter(c => c.parent_session_id === b.session_id);
+    const row = h('div', { class: 'conversation-row' },
+      h('div', { class: 'row' }, h('span', { class: 'provider-badge' }, providerNames[b.provider]), h('b', null, b.title)),
+      h('div', { class: 'muted' }, `${b.git_branch || 'Unknown branch'} · ${b.status} · ${fmtDate(b.modified)}`),
+      h('div', { class: 'row' },
+        b.resume_command ? h('button', { onclick: () => copyText(b.resume_command) }, 'Copy resume') : null,
+        h('button', { onclick: () => previewConversation(b) }, 'Transcript'),
+        ...(b.artifact_paths || []).map(path => h('button', { onclick: async () => {
+          try {
+            const data = await api('GET', `/api/sessions/${enc(b.session_id)}/artifact?path=${enc(path)}`);
+            openModal(h('h2', null, path.split('/').pop()), h('pre', null, data.text), h('button', { onclick: closeModal }, 'Close'));
+          } catch (e) { toast(e.message); }
+        } }, path.split('/').pop()))),
+      nested.length ? h('details', { open: !$('#hide-subagents').checked }, h('summary', null, `Show subagents (${nested.length})`),
+        ...nested.map(c => conversationRow(c, children, next))) : null);
+    return row;
+  }
+
+  $('#btn-repositories').onclick = () => {
+    const groups = (state.view && state.view.repositories) || [];
+    const all = groups.flatMap(g => g.sessions);
+    openModal(h('h2', null, 'Repositories'), ...groups.map(g => {
+      const roots = g.sessions.filter(s => (providerFilter === 'all' || s.provider === providerFilter) &&
+        (!s.is_subagent || (!$('#hide-subagents').checked && !all.some(p => p.session_id === s.parent_session_id))));
+      return roots.length ? h('section', { class: 'repo-card' }, h('h3', null, shortProject(g.repo_root)),
+        ...roots.map(b => conversationRow(b, all))) : null;
+    }), h('button', { onclick: closeModal }, 'Close'));
+  };
+  $('#btn-health').onclick = () => openModal(h('h2', null, 'Provider diagnostics'),
+    ...Object.entries((state.view && state.view.diagnostics) || {}).map(([provider, info]) =>
+      h('section', { class: 'repo-card' }, h('h3', null, providerNames[provider]),
+        h('div', null, `${info.sessions} sessions · ${info.errors.length} parser warnings · ${info.unattributed || 0} without repository`),
+        ...info.errors.map(e => h('div', { class: 'warn' }, e)))), h('button', { onclick: closeModal }, 'Close'));
+
   function renderBin() {
     const v = state.view;
+    if (!v) return;
     const filter = $('#bin-filter').value.trim().toLowerCase();
-    const items = (v.bin || []).filter((b) => !filter || (b.title + ' ' + b.project + ' ' + b.first_prompt).toLowerCase().includes(filter));
-    const sig = JSON.stringify([filter, v.mtime, items.map((b) => [b.session_id, b.title, b.context_pct])]);
-    $('#bin-count').textContent = `${(v.bin || []).length} unplaced`;
+    const items = (v.bin || []).filter((b) => showSession(b) && (!filter || (b.title + ' ' + b.project + ' ' + b.first_prompt).toLowerCase().includes(filter)));
+    const sig = JSON.stringify([filter, providerFilter, $('#hide-subagents').checked, v.mtime, items]);
+    $('#bin-count').textContent = `${items.length} unplaced`;
     if (sig === state.binSig) return;
     state.binSig = sig;
     const wrap = $('#bin-items');
     const scroll = wrap.scrollLeft;
     wrap.replaceChildren(...items.map((b) => {
       const el = h('div', { class: 'bin-item', draggable: 'true', 'data-sid': b.session_id },
-        h('div', { class: 't' }, b.title),
-        h('div', { class: 'm' }, `${shortProject(b.project)} - ${fmtDate(b.created)}`),
+        h('div', { class: 't' }, h('span', { class: 'provider-badge' }, providerNames[b.provider]), ' ', b.title),
+        h('div', { class: 'm' }, `${shortProject(b.repo_root || b.project)} · ${b.git_branch || 'Unknown branch'} · ${b.status}`),
+        h('div', { class: 'bin-actions' },
+          h('button', { onclick: () => copyText(b.resume_command), disabled: !b.resume_command }, 'Copy resume'),
+          h('button', { onclick: () => previewConversation(b) }, 'Transcript'),
+          b.subagent_count ? h('button', { onclick: () => openModal(conversationRow(b, v.repositories.flatMap(g => g.sessions)), h('button', { onclick: closeModal }, 'Close')) }, `Agents (${b.subagent_count})`) : null),
         h('div', { class: 'm' }, `${b.context_pct}% ctx - ${fmtMB(b.file_size)}`),
         h('div', { class: 'sugg' }, h('span', { class: 'muted' }, '...')));
       el.addEventListener('dragstart', (e) => {

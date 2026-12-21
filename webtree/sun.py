@@ -40,7 +40,8 @@ def overall_layer(claude_dir: pathlib.Path) -> list[SunFile]:
 def project_layer(claude_dir: pathlib.Path, project: str, cwd: str = "") -> list[SunFile]:
     """Files that apply to sessions in one project."""
     files = []
-    memory_dir = claude_dir / "projects" / project / "memory"
+    # Repository paths from other providers are not Claude project folder names.
+    memory_dir = claude_dir / "projects" / (project if pathlib.Path(project).name == project else project.replace("/", "-")) / "memory"
     index = memory_dir / "MEMORY.md"
     if index.is_file():
         files.append(_read("memory index", index))

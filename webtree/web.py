@@ -10,7 +10,7 @@ import pydantic
 import uvicorn
 from fastapi import responses, staticfiles
 
-from webtree import core, sessions
+from webtree import core
 
 STATIC_DIR = pathlib.Path(__file__).parent / "static"
 ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost"})
@@ -185,9 +185,7 @@ def create_app(wt: core.Core) -> fastapi.FastAPI:
 
     @app.get("/api/pulse")
     def pulse() -> dict:
-        paths = wt.index.transcript_paths()
-        newest = max((p.stat().st_mtime for p in paths if p.exists()), default=0.0)
-        return {"mtime": wt.store.mtime(), "busy": jobs.busy(), "sessions": f"{len(paths)}:{newest}"}
+        return {"mtime": wt.store.mtime(), "busy": jobs.busy(), "sessions": wt.index.stamp()}
 
     @app.get("/api/sun")
     def sun_view(project: str | None = None, content: bool = False) -> dict:
@@ -225,8 +223,16 @@ def create_app(wt: core.Core) -> fastapi.FastAPI:
 
     @app.get("/api/sessions/{session_id}/transcript")
     def session_transcript(session_id: str, max_chars: int = 20_000) -> dict:
-        text = sessions.render_transcript(wt.session(session_id).path)
+        text = wt.index.load_transcript(wt.session(session_id))
         return {"text": text[:max_chars], "total_chars": len(text), "truncated": len(text) > max_chars}
+
+    @app.get("/api/sessions/{session_id}/artifact")
+    def session_artifact(session_id: str, path: str) -> dict:
+        session = wt.session(session_id)
+        if path not in session.artifact_paths:
+            raise fastapi.HTTPException(404, "unknown artifact")
+        with pathlib.Path(path).open(errors="replace") as handle:
+            return {"text": handle.read(100_000)}
 
     @app.get("/api/sessions/{session_id}/suggest")
     def suggest(session_id: str, limit: int = 5) -> list[dict]:
