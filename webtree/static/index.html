@@ -15,6 +15,8 @@
   <button id="btn-zoom-in" title="Zoom in">+</button>
   <button id="btn-clusters">Propose clusters</button>
   <button id="btn-sun">Head</button>
+  <button id="btn-repositories">Repositories</button>
+  <button id="btn-health">Diagnostics</button>
   <span class="spacer"></span>
   <span id="status"></span>
   <div class="menu">
@@ -35,6 +37,8 @@
     <span class="bin-title">DROP BIN</span>
     <span id="bin-count"></span>
     <input id="bin-filter" placeholder="filter...">
+    <div id="provider-filters" class="provider-filters"></div>
+    <label><input type="checkbox" id="hide-subagents" checked> Hide Subagents</label>
     <span class="hint">drag onto the head or a planet, or click a suggested parent</span>
   </div>
   <div id="bin-items"></div>

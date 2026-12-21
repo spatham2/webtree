@@ -12,7 +12,7 @@ def _env_path(name: str, default: pathlib.Path) -> pathlib.Path:
 
 @dataclasses.dataclass(frozen=True)
 class Config:
-    """Locations of Claude state and Web Tree's own state."""
+    """Locations of CLI state and Web Tree's own state."""
 
     claude_dir: pathlib.Path
     data_dir: pathlib.Path
@@ -24,6 +24,11 @@ class Config:
     summary_model: str
     reviewer_model: str
     auto_knowledge: bool
+
+    codex_dir: pathlib.Path = dataclasses.field(default_factory=lambda: pathlib.Path.home() / ".codex")
+    antigravity_dirs: tuple[pathlib.Path, ...] = ()
+    index_path: pathlib.Path | None = None
+    registry_path: pathlib.Path | None = None
 
     @property
     def projects_dir(self) -> pathlib.Path:
@@ -51,7 +56,12 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        claude_dir = _env_path("WEBTREE_CLAUDE_DIR", pathlib.Path.home() / ".claude")
+        claude_dir = _env_path("WEBTREE_CLAUDE_DIR", _env_path("CLAUDE_CONFIG_DIR", pathlib.Path.home() / ".claude"))
+        index_home = _env_path("WEBTREE_HOME", pathlib.Path.home() / ".webtree")
+        agy = _env_path("ANTIGRAVITY_HOME", pathlib.Path.home() / ".gemini/antigravity-cli")
+        agy_dirs = (agy,)
+        if os.environ.get("WEBTREE_AGY_DESKTOP") == "1":
+            agy_dirs += (pathlib.Path.home() / ".gemini/antigravity", pathlib.Path.home() / ".gemini/antigravity-ide")
         return cls(
             claude_dir=claude_dir,
             data_dir=_env_path("WEBTREE_HOME", claude_dir / "webtree"),
@@ -62,5 +72,9 @@ class Config:
             cluster_similarity=float(os.environ.get("WEBTREE_CLUSTER_SIMILARITY", "0.3")),
             summary_model=os.environ.get("WEBTREE_SUMMARY_MODEL", "haiku"),
             reviewer_model=os.environ.get("WEBTREE_REVIEWER_MODEL", "opus"),
+            codex_dir=_env_path("CODEX_HOME", pathlib.Path.home() / ".codex"),
+            antigravity_dirs=agy_dirs,
+            index_path=index_home / "index.sqlite",
+            registry_path=index_home / "registry.jsonl",
             auto_knowledge=os.environ.get("WEBTREE_AUTO_KNOWLEDGE", "1") != "0",
         )

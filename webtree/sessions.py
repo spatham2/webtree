@@ -5,12 +5,16 @@ import datetime
 import json
 import pathlib
 import threading
+import shlex
+import time
+
+from webtree.repositories import resolve_repo_root
 
 TITLE_MAX = 80
 
 
 @dataclasses.dataclass
-class Session:
+class UnifiedSession:
     """Facts about one transcript, derived from its `.jsonl` file."""
 
     session_id: str
@@ -30,10 +34,41 @@ class Session:
     context_tokens: int
     message_count: int
 
+    provider: str = "claude"
+    native_id: str = ""
+    repo_root: str = ""
+    repo_attribution: str = "metadata"
+    status: str = "idle"
+    is_subagent: bool = False
+    parent_session_id: str | None = None
+    subagent_count: int = 0
+    artifact_paths: tuple[str, ...] = ()
+    resume_command: str = ""
+
     def to_dict(self) -> dict:
         data = dataclasses.asdict(self)
         data["path"] = str(self.path)
+        data.update(id=self.native_id or self.session_id, repoRoot=self.repo_root,
+                    gitBranch=self.git_branch, isSubagent=self.is_subagent,
+                    parentSessionId=self.parent_session_id, subagentCount=self.subagent_count,
+                    createdAt=int(datetime.datetime.fromisoformat(self.created.replace("Z", "+00:00")).timestamp() * 1000),
+                    updatedAt=int(datetime.datetime.fromisoformat(self.modified.replace("Z", "+00:00")).timestamp() * 1000),
+                    transcriptPath=str(self.path), artifactPaths=list(self.artifact_paths),
+                    resumeCommand=self.resume_command)
         return data
+
+
+Session = UnifiedSession
+
+
+@dataclasses.dataclass(frozen=True)
+class NormalizedMessage:
+    role: str
+    text: str
+
+
+def render_messages(messages: list[NormalizedMessage]) -> str:
+    return "\n".join(f"## {message.role.title()}\n\n{message.text}\n" if message.role != "tool" else message.text + "\n" for message in messages)
 
 
 def _text_of(content: object) -> str:
@@ -61,43 +96,48 @@ def parse_session(path: pathlib.Path) -> Session:
     custom_title = ai_title = first_prompt = cwd = git_branch = model = created = ""
     lifetime = cache_read = context = messages = 0
     seen_message_ids: set[str] = set()
-    with path.open("rb") as handle:
-        for raw in handle:
-            try:
-                entry = json.loads(raw)
-            except json.JSONDecodeError:
+    recognized = False
+    for entry in active_entries(path):
+        kind = entry.get("type")
+        if kind in ("custom-title", "ai-title", "user", "assistant", "system", "summary", "file-history-snapshot"):
+            recognized = True
+        if kind == "custom-title":
+            custom_title = entry.get("customTitle") or custom_title
+        elif kind == "ai-title":
+            ai_title = entry.get("aiTitle") or ai_title
+        elif kind in ("user", "assistant"):
+            if entry.get("isSidechain"):
                 continue
-            kind = entry.get("type")
-            if kind == "custom-title":
-                custom_title = entry.get("customTitle") or custom_title
-            elif kind == "ai-title":
-                ai_title = entry.get("aiTitle") or ai_title
-            elif kind in ("user", "assistant"):
-                if entry.get("isSidechain"):
-                    continue
-                created = created or entry.get("timestamp", "")
-                cwd = cwd or entry.get("cwd", "")
-                git_branch = entry.get("gitBranch", git_branch) or git_branch
-                message = entry.get("message") or {}
-                if kind == "user":
-                    if not first_prompt and not entry.get("isMeta"):
-                        text = _text_of(message.get("content"))
-                        if _is_real_prompt(text):
-                            first_prompt = text.strip()
-                    continue
-                message_id = message.get("id") or entry.get("uuid", "")
-                usage = message.get("usage")
-                if not usage or message_id in seen_message_ids:
-                    continue
-                seen_message_ids.add(message_id)
-                messages += 1
-                model = message.get("model") or model
-                written = usage.get("input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
-                read = usage.get("cache_read_input_tokens", 0)
-                output = usage.get("output_tokens", 0)
-                lifetime += written + output
-                cache_read += read
-                context = written + read + output
+            created = created or entry.get("timestamp", "")
+            cwd = cwd or entry.get("cwd", "")
+            git_branch = entry.get("gitBranch", git_branch) or git_branch
+            message = entry.get("message") or {}
+            if kind == "user":
+                if not first_prompt and not entry.get("isMeta"):
+                    text = _text_of(message.get("content"))
+                    if _is_real_prompt(text):
+                        first_prompt = text.strip()
+                continue
+            message_id = message.get("id") or entry.get("uuid", "")
+            usage = message.get("usage")
+            if not usage or message_id in seen_message_ids:
+                continue
+            seen_message_ids.add(message_id)
+            messages += 1
+            model = message.get("model") or model
+            written = usage.get("input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
+            read = usage.get("cache_read_input_tokens", 0)
+            output = usage.get("output_tokens", 0)
+            lifetime += written + output
+            cache_read += read
+            context = written + read + output
+    if not recognized and stat.st_size:
+        raise ValueError("unrecognized Claude transcript format")
+    if created:
+        try:
+            datetime.datetime.fromisoformat(created.replace("Z", "+00:00"))
+        except (ValueError, AttributeError):
+            created = ""
     if custom_title:
         title, source = custom_title, "custom"
     elif ai_title:
@@ -130,8 +170,35 @@ def parse_session(path: pathlib.Path) -> Session:
         cache_read_tokens=cache_read,
         context_tokens=context,
         message_count=messages,
+        native_id=path.stem,
+        repo_root=resolve_repo_root(cwd),
+        status="active" if time.time() - stat.st_mtime < 120 else "idle",
+        resume_command=f"claude --resume {shlex.quote(path.stem)}",
     )
 
+
+def json_entries(path: pathlib.Path):
+    with path.open("rb") as handle:
+        for raw in handle:
+            try:
+                entry = json.loads(raw)
+                if isinstance(entry, dict):
+                    yield entry
+            except (ValueError, UnicodeError):
+                continue
+
+
+def active_entries(path: pathlib.Path):
+    entries = list(json_entries(path))
+    graph = {e["uuid"]: e for e in entries if e.get("uuid") and not e.get("isSidechain")}
+    leaf = next((e for e in reversed(entries) if e.get("uuid") in graph and e.get("type") in ("user", "assistant")), None)
+    if not leaf or not any("parentUuid" in e for e in graph.values()):
+        return entries
+    active = set()
+    while leaf and leaf["uuid"] not in active:
+        active.add(leaf["uuid"])
+        leaf = graph.get(leaf.get("parentUuid"))
+    return [e for e in entries if not e.get("uuid") or e["uuid"] in active or e.get("type") in ("custom-title", "ai-title")]
 
 class SessionIndex:
     """Cached scan of every transcript under the projects directory."""
@@ -169,31 +236,30 @@ class SessionIndex:
         return sessions
 
 
-def render_transcript(path: pathlib.Path) -> str:
-    """Render a transcript's main-thread user and assistant text as markdown."""
+def load_claude_messages(path: pathlib.Path) -> list[NormalizedMessage]:
+    """Load the main thread's normalized messages."""
     parts = []
-    with path.open("rb") as handle:
-        for raw in handle:
-            try:
-                entry = json.loads(raw)
-            except json.JSONDecodeError:
+    for entry in active_entries(path):
+        if entry.get("type") not in ("user", "assistant") or entry.get("isSidechain") or entry.get("isMeta"):
+            continue
+        message = entry.get("message") or {}
+        content = message.get("content")
+        if entry["type"] == "user":
+            text = _text_of(content)
+            if _is_real_prompt(text):
+                parts.append(NormalizedMessage("user", text.strip()))
+            continue
+        blocks = content if isinstance(content, list) else []
+        for block in blocks:
+            if not isinstance(block, dict):
                 continue
-            if entry.get("type") not in ("user", "assistant") or entry.get("isSidechain") or entry.get("isMeta"):
-                continue
-            message = entry.get("message") or {}
-            content = message.get("content")
-            if entry["type"] == "user":
-                text = _text_of(content)
-                if _is_real_prompt(text):
-                    parts.append(f"## User\n\n{text.strip()}\n")
-                continue
-            blocks = content if isinstance(content, list) else []
-            for block in blocks:
-                if not isinstance(block, dict):
-                    continue
-                if block.get("type") == "text" and block.get("text", "").strip():
-                    parts.append(f"## Assistant\n\n{block['text'].strip()}\n")
-                elif block.get("type") == "tool_use":
-                    args = json.dumps(block.get("input", {}))[:300]
-                    parts.append(f"- tool `{block.get('name')}`: `{args}`\n")
-    return "\n".join(parts)
+            if block.get("type") == "text" and block.get("text", "").strip():
+                parts.append(NormalizedMessage("assistant", block["text"].strip()))
+            elif block.get("type") == "tool_use":
+                args = json.dumps(block.get("input", {}))[:300]
+                parts.append(NormalizedMessage("tool", f"- tool `{block.get('name')}`: `{args}`"))
+    return parts
+
+
+def render_transcript(path: pathlib.Path) -> str:
+    return render_messages(load_claude_messages(path))

@@ -6,29 +6,29 @@ import shlex
 import threading
 import uuid
 
-from webtree import branches, claude_cli, config, palettes, store, sun, topics
+from webtree import providers, branches, claude_cli, config, palettes, store, sun, topics
 from webtree import sessions as sessions_mod
 
 SUN = "sun"
 LEVELS = ("full", "compacted", "extra_compacted")
 SUMMARY_PROMPTS = {
     "compacted": (
-        "Summarize this Claude Code conversation so another session can use it as context. Keep goals, decisions, "
+        "Summarize this CLI conversation so another session can use it as context. Keep goals, decisions, "
         "file paths, commands, open problems, and current state. Use terse bullets. At most 600 words."
     ),
     "extra_compacted": (
-        "Summarize this Claude Code conversation in at most 120 words: the goal, key decisions, and current state."
+        "Summarize this CLI conversation in at most 120 words: the goal, key decisions, and current state."
     ),
-    "brief": "In one sentence of at most 30 words, say what this Claude Code conversation is about.",
+    "brief": "In one sentence of at most 30 words, say what this CLI conversation is about.",
 }
 TRANSCRIPT_CHAR_LIMIT = 400_000
 KNOWLEDGE_PROMPT = (
-    "From this Claude Code conversation, extract the durable facts another session working on the same project "
+    "From this CLI conversation, extract the durable facts another session working on the same project "
     "should know: how things work, decisions and why, file paths, commands, constraints, and gotchas. Exclude the "
     "play-by-play, status, and next steps. Group under short headings, terse bullets. At most 500 words."
 )
 KNOWLEDGE_MERGE_PROMPT = (
-    "Merge these knowledge files from related Claude Code sessions into one knowledge file for the project. "
+    "Merge these knowledge files from related CLI sessions into one knowledge file for the project. "
     "Keep every durable fact, drop duplicates, resolve conflicts in favor of the newer file, and note the session "
     "a fact came from only when it matters. Group under short headings, terse bullets. At most 1000 words."
 )
@@ -57,7 +57,11 @@ class Core:
     def __init__(self, cfg: config.Config | None = None) -> None:
         self.cfg = cfg or config.Config.from_env()
         self.store = store.TreeStore(self.cfg.tree_path)
-        self.index = sessions_mod.SessionIndex(self.cfg.projects_dir)
+        self.index = providers.ConversationIndex([
+            providers.ClaudeProvider(self.cfg.projects_dir, self.cfg.claude_bin),
+            providers.CodexProvider(self.cfg.codex_dir),
+            providers.AntigravityProvider(self.cfg.antigravity_dirs, self.cfg.registry_path or self.cfg.data_dir / "registry.jsonl"),
+        ], self.cfg.index_path or self.cfg.data_dir / "index.sqlite")
         self._summary_locks: dict[tuple[str, str], threading.Lock] = {}
         self._locks_guard = threading.Lock()
         self._knowledge_status: dict[str, str] = {}
@@ -137,7 +141,7 @@ class Core:
             nodes[node_id] = item
         binned = [
             dict(s.to_dict(), **self.session_stats(s))
-            for sid, s in sorted(all_sessions.items(), key=lambda kv: kv[1].created, reverse=True)
+            for sid, s in sorted(all_sessions.items(), key=lambda kv: kv[1].modified, reverse=True)
             if sid not in placed
         ]
         return {
@@ -147,10 +151,19 @@ class Core:
             "reviews": tree["reviews"],
             "signals": tree["signals"],
             "bin": binned,
+            "repositories": self.repository_view(all_sessions, placed),
+            "diagnostics": self.index.diagnostics,
             "palettes": {"master": palettes.MASTER, "schemes": palettes.SCHEMES, "tiers": palettes.TIERS[:2]},
             "context_window": self.cfg.context_window,
             "mtime": self.store.mtime(),
         }
+
+    def repository_view(self, sessions, placed):
+        groups = {}
+        for session in sorted(sessions.values(), key=lambda s: s.modified, reverse=True):
+            key = session.repo_root or session.project
+            groups.setdefault(key, []).append(dict(session.to_dict(), placed=session.session_id in placed))
+        return [{"repo_root": root, "sessions": entries} for root, entries in groups.items()]
 
     # ----- placement -----
 
@@ -166,7 +179,7 @@ class Core:
             s = all_sessions.get(node.get("session_id") or "")
             if not s or node["kind"] != "planet" or s.session_id == session_id:
                 continue
-            same_project = s.project == target.project
+            same_project = (s.repo_root or s.project) == (target.repo_root or target.project)
             sim = topics.similarity(target_tokens, topics.tokens(s.title))
             created = datetime.datetime.fromisoformat(s.created.replace("Z", "+00:00"))
             gap_hours = abs((target_time - created).total_seconds()) / 3600
@@ -372,7 +385,9 @@ class Core:
         if cloud["kind"] != "cloud":
             raise CoreError("only clouds can be instantiated")
         parent = self.session(self._node(tree, cloud["parent"])["session_id"])
-        project_dir = self.cfg.projects_dir / parent.project
+        if parent.provider != "claude":
+            raise CoreError("Automated branching is currently available for Claude sessions. Use the CLI resume command to branch this session.")
+        project_dir = parent.path.parent
         before = claude_cli.list_transcripts(project_dir)
         request = branches.BranchRequest(
             parent.session_id, parent.cwd, project_dir, cloud.get("note", ""), self.cfg.claude_bin
@@ -433,7 +448,9 @@ class Core:
         if not node.get("session_id"):
             raise CoreError("clouds have no session yet")
         s = self.session(node["session_id"])
-        return f"cd {shlex.quote(s.cwd or str(pathlib.Path.home()))} && {self.cfg.claude_bin} --resume {s.session_id}"
+        if not s.resume_command:
+            raise CoreError("This subagent has no standalone resume command")
+        return f"cd {shlex.quote(s.cwd or str(pathlib.Path.home()))} && {s.resume_command}"
 
     # ----- clusters -----
 
@@ -580,7 +597,7 @@ class Core:
             cache = self._summary_path(s, level)
             if cache.is_file():
                 return cache.read_text()
-            transcript = sessions_mod.render_transcript(s.path)[-TRANSCRIPT_CHAR_LIMIT:]
+            transcript = self.index.load_transcript(s)[-TRANSCRIPT_CHAR_LIMIT:]
             text = self._ask(SUMMARY_PROMPTS[level], transcript, self.cfg.summary_model, s.cwd).strip()
             cache.parent.mkdir(parents=True, exist_ok=True)
             for old in cache.parent.glob(f"{session_id}.{level}.*.md"):
@@ -624,7 +641,7 @@ class Core:
             raise CoreError("clouds have no session yet")
         s = self.session(session_id)
         with self._knowledge_lock(session_id):
-            transcript = sessions_mod.render_transcript(s.path)[-TRANSCRIPT_CHAR_LIMIT:]
+            transcript = self.index.load_transcript(s)[-TRANSCRIPT_CHAR_LIMIT:]
             text = self._ask(KNOWLEDGE_PROMPT, transcript, self.cfg.summary_model, s.cwd).strip()
             path = self.session_knowledge_path(session_id)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -716,7 +733,7 @@ class Core:
             if level not in LEVELS:
                 raise CoreError(f"level must be one of {LEVELS}")
             s = self.session(self._node(tree, source)["session_id"])
-            content = sessions_mod.render_transcript(s.path) if level == "full" else self.summary(s.session_id, level)
+            content = self.index.load_transcript(s) if level == "full" else self.summary(s.session_id, level)
             body = f"# Context pulled from session: {s.title} (`{s.session_id}`, {level})\n\n{content}\n"
         pull_id = _new_id("pull")
         path = self.cfg.pulls_dir / f"{pull_id}.md"
@@ -786,8 +803,11 @@ class Core:
                 text = self._ask(REVIEW_PROMPT, material, self.cfg.reviewer_model, target.cwd)
             else:
                 source = self.session(self._node(tree, review["reviewer"])["session_id"])
-                args = ["-p", "--resume", source.session_id, "--fork-session", "--no-session-persistence"]
-                text = claude_cli.run(self.cfg.claude_bin, [*args, f"{REVIEW_PROMPT}\n\n{material}"], source.cwd)
+                if source.provider != "claude":
+                    text = self._ask(REVIEW_PROMPT, material + "\n\n" + self.index.load_transcript(source)[-TRANSCRIPT_CHAR_LIMIT:], self.cfg.reviewer_model, source.cwd)
+                else:
+                    args = ["-p", "--resume", source.session_id, "--fork-session", "--no-session-persistence"]
+                    text = claude_cli.run(self.cfg.claude_bin, [*args, f"{REVIEW_PROMPT}\n\n{material}"], source.cwd)
         except (claude_cli.ClaudeError, CoreError, OSError) as exc:
             return self.fail_review(review_id, str(exc))
         path = self.cfg.reviews_dir / f"{review_id}.md"
