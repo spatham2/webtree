@@ -81,7 +81,7 @@ class ConversationIndex:
                                 stat = path.stat()
                                 seen_paths.add(str(path))
                                 extra = provider.fingerprint(path) if hasattr(provider, 'fingerprint') else ()
-                                fingerprint = repr((3, stat.st_mtime_ns, stat.st_size, watch, extra))
+                                fingerprint = repr((4, stat.st_mtime_ns, stat.st_size, watch, extra))
                                 cached = db.execute('SELECT data FROM sessions WHERE path=? AND fingerprint=?', (str(path), fingerprint)).fetchone()
                                 if cached:
                                     data = json.loads(cached[0])

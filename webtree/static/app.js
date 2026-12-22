@@ -164,7 +164,8 @@
         ok = false;
       }
       ta.remove();
-      toast(ok ? 'Copied to clipboard' : 'Copy failed; select the text manually', ok ? 'info' : undefined);
+      if (ok) toast('Copied to clipboard', 'info');
+      else openModal(h('h2', null, 'Copy to clipboard'), h('pre', null, text), h('button', { onclick: closeModal }, 'Close'));
     }
   }
 
@@ -227,10 +228,10 @@
       const old = state.pulse;
       const treeChanged = !old || old.mtime !== pulse.mtime || JSON.stringify(old.busy) !== JSON.stringify(pulse.busy);
       const sessionsChanged = old && old.sessions !== pulse.sessions && now - state.lastView > SESSION_REFRESH_MS;
-      state.pulse = pulse;
       if (!force && !treeChanged && !sessionsChanged && now - state.lastView < FULL_REFRESH_MS) return;
       const view = await api('GET', '/api/view');
       state.lastView = now;
+      state.pulse = pulse;
       applyView(view);
       $('#status').textContent = 'synced ' + new Date().toLocaleTimeString();
     } catch (e) {
@@ -255,6 +256,15 @@
     renderList();
     renderPanel(false);
     renderSettings();
+    // Repository and transcript dialogs may remain open during a metadata refresh.
+    const visibleTitles = $('#modal').querySelectorAll('[data-session-title]');
+    if (visibleTitles.length) {
+      const sessions = new Map((view.repositories || []).flatMap(group => group.sessions.map(session => [session.session_id, session.title])));
+      for (const element of visibleTitles) {
+        const title = sessions.get(element.dataset.sessionTitle);
+        if (title) element.textContent = title;
+      }
+    }
   }
 
   // ---------- layout ----------
@@ -1161,11 +1171,24 @@
 
   const isPlanetOrSun = (hit) => hit.type === 'sun' || (hit.type === 'planet' && !nodes()[hit.id].missing);
 
+  let canvasClick = null;
+  let planetSelectTimer = null;
+
   canvas.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
     const [x, y] = canvasPoint(e);
     const hit = hitTest(x, y);
     hideTip();
+    clearTimeout(planetSelectTimer);
+    planetSelectTimer = null;
+    // The first click may open the side panel and resize the canvas.
+    // Preserve its planet through the second click's hit test.
+    if (e.detail === 2 && canvasClick) {
+      state.drag = { kind: 'resume', from: canvasClick, sx: x, sy: y, moved: false };
+      e.preventDefault();
+      return;
+    }
+    canvasClick = hit && hit.type === 'planet' ? hit : null;
     if (hit) state.drag = { kind: 'node', from: hit, sx: x, sy: y, moved: false };
     else state.drag = { kind: 'pan', sx: x, sy: y, cam0: { ...state.cam }, moved: false };
     e.preventDefault();
@@ -1199,22 +1222,37 @@
     if (!d) return;
     const target = state.dropTarget;
     state.dropTarget = null;
+    if (d.moved) canvasClick = null;
     if (d.kind === 'node') {
-      if (!d.moved) onClick(d.from);
-      else if (target) onNodeDrop(d.from, target);
+      if (!d.moved) {
+        if (d.from.type === 'planet' && $('#panel').classList.contains('hidden')) {
+          clearTimeout(planetSelectTimer);
+          planetSelectTimer = setTimeout(() => {
+            planetSelectTimer = null;
+            onClick(d.from);
+          }, 450);
+        } else onClick(d.from);
+      } else if (target) onNodeDrop(d.from, target);
     }
   });
 
   function copyResume(id) {
     const n = nodes()[id];
     if (!n || !n.session_id) return toast('Only planets have a session to resume');
-    if (n.session && n.session.resume_command) copyText(n.session.resume_command);
+    if (!n.session || !n.session.resume_command) return toast('No resume command is available for this session');
+    copyText(n.session.resume_command);
   }
 
   canvas.addEventListener('dblclick', (e) => {
     const [x, y] = canvasPoint(e);
-    const hit = hitTest(x, y);
-    if (hit && hit.type === 'planet') copyResume(hit.id);
+    clearTimeout(planetSelectTimer);
+    planetSelectTimer = null;
+    const hit = canvasClick || hitTest(x, y);
+    canvasClick = null;
+    if (hit && hit.type === 'planet') {
+      copyResume(hit.id);
+      onClick(hit);
+    }
   });
 
   canvas.addEventListener('wheel', (e) => {
@@ -1368,6 +1406,8 @@
   // ---------- selection + side panel ----------
 
   function select(sel) {
+    clearTimeout(planetSelectTimer);
+    planetSelectTimer = null;
     state.selected = sel;
     if (sel && sel.type === 'node') {
       const n = nodes()[sel.id];
@@ -2134,10 +2174,19 @@
     if (!state.view) return;
     const { rows, children } = listRows();
     const sel = state.selected && state.selected.id;
-    const sig = JSON.stringify([rows, sel, state.view.mtime, state.view.busy, [...state.listCollapsed]]);
-    if (sig === state.listSig) return;
-    state.listSig = sig;
+    const labels = rows.map(row => {
+      const n = nodes()[row.id];
+      const c = clusters()[row.id];
+      return [row, titleOf(row.id), c?.members.length, n?.group, n?.error,
+        n?.session?.provider, n?.colors, n?.tier, n?.context_pct, n?.badge, n?.sun_drift];
+    });
+    const sig = JSON.stringify([labels, state.view.signals, [...state.listCollapsed]]);
     const wrap = $('#list-items');
+    if (sig === state.listSig) {
+      for (const item of wrap.children) item.classList.toggle('sel', item.dataset.id === sel);
+      return;
+    }
+    state.listSig = sig;
     const scroll = wrap.scrollTop;
     wrap.replaceChildren(...rows.map((row) => {
       const hasKids = row.type === 'cluster' || (children[row.id] || []).length > 0;
@@ -2193,7 +2242,7 @@
   async function previewConversation(b) {
     try {
       const tr = await api('GET', `/api/sessions/${enc(b.session_id)}/transcript`);
-      openModal(h('h2', null, b.title), h('pre', null, tr.text), h('button', { onclick: closeModal }, 'Close'));
+      openModal(h('h2', { 'data-session-title': b.session_id }, b.title), h('pre', null, tr.text), h('button', { onclick: closeModal }, 'Close'));
     } catch (e) { toast(e.message); }
   }
 
@@ -2202,7 +2251,7 @@
     const next = new Set([...seen, b.session_id]);
     const nested = children.filter(c => c.parent_session_id === b.session_id);
     const row = h('div', { class: 'conversation-row' },
-      h('div', { class: 'row' }, h('span', { class: 'provider-badge' }, providerNames[b.provider]), h('b', null, b.title)),
+      h('div', { class: 'row' }, h('span', { class: 'provider-badge' }, providerNames[b.provider]), h('b', { 'data-session-title': b.session_id }, b.title)),
       h('div', { class: 'muted' }, `${b.git_branch || 'Unknown branch'} · ${b.status} · ${fmtDate(b.modified)}`),
       h('div', { class: 'row' },
         b.resume_command ? h('button', { onclick: () => copyText(b.resume_command) }, 'Copy resume') : null,
