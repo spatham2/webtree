@@ -35,8 +35,8 @@ class CodexProvider(IncrementalProvider):
         index = self.root / 'session_index.jsonl'
         if index.is_file():
             for row in json_entries(index):
-                if row.get('id'):
-                    self.metadata.setdefault(row['id'], {}).setdefault('title', row.get('thread_name', ''))
+                if row.get('id') and row.get('thread_name'):
+                    self.metadata.setdefault(row['id'], {})['index_name'] = row['thread_name']
 
     def parse_session_header(self, path):
         records = list(header(path))
@@ -62,7 +62,7 @@ class CodexProvider(IncrementalProvider):
             git = {}
         archived = 'archived_sessions' in path.parts or row.get('archived')
         return make_session(self.name, path, native, meta.get('cwd') or row.get('cwd') or '',
-                            git.get('branch') or meta.get('git_branch') or row.get('git_branch') or '', row.get('title') or row.get('name') or '',
+                            git.get('branch') or meta.get('git_branch') or row.get('git_branch') or '', row.get('name') or row.get('index_name') or row.get('title') or '',
                             prompt or row.get('first_user_message') or '', meta.get('timestamp') or row.get('created_at'),
                             is_subagent=bool(parent or agent is not None), parent_session_id=f'codex:{parent}' if parent else None,
                             status='archived' if archived else 'idle' if edge.get('status') == 'closed' else 'active' if time.time()-path.stat().st_mtime < 120 else 'idle',

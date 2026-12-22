@@ -89,3 +89,42 @@ def test_repository_resolution_for_worktree_and_uri(tmp_path):
     alias = tmp_path / 'alias'
     alias.symlink_to(linked, target_is_directory=True)
     assert resolve_repo_root(alias.as_uri()) == str(repo)
+
+
+def test_codex_rename_updates_placed_session_without_transcript_change(wt):
+    codex = wt.cfg.codex_dir
+    rollout = write_jsonl(codex / 'sessions/rollout-rename.jsonl', {
+        'type': 'session_meta', 'payload': {'id': 'rename', 'cwd': '/tmp'},
+    })
+    original_mtime = rollout.stat().st_mtime_ns
+    database = codex / 'state_5.sqlite'
+    with sqlite3.connect(database) as db:
+        db.execute('CREATE TABLE threads (id TEXT, title TEXT, name TEXT)')
+        db.execute('CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)')
+        db.execute('INSERT INTO threads VALUES (?, ?, ?)', ('rename', 'Original generated title', None))
+    node = wt.place('codex:rename', core.SUN)
+    assert wt.view()['nodes'][node]['session']['title'] == 'Original generated title'
+    old_stamp = wt.index.stamp()
+    with sqlite3.connect(database) as db:
+        db.execute('UPDATE threads SET name = ? WHERE id = ?', ('Webtree', 'rename'))
+    assert wt.index.stamp() != old_stamp
+    assert rollout.stat().st_mtime_ns == original_mtime
+    assert wt.view()['nodes'][node]['session']['title'] == 'Webtree'
+    assert wt.view()['nodes'][node]['session']['resume_command'] == 'codex resume rename'
+    assert core.Core(wt.cfg).view()['nodes'][node]['session']['title'] == 'Webtree'
+
+
+def test_codex_session_index_rename_overrides_generated_title(wt):
+    codex = wt.cfg.codex_dir
+    write_jsonl(codex / 'sessions/rollout-rename.jsonl', {
+        'type': 'session_meta', 'payload': {'id': 'rename', 'cwd': '/tmp'},
+    })
+    with sqlite3.connect(codex / 'state_5.sqlite') as db:
+        db.execute('CREATE TABLE threads (id TEXT, title TEXT)')
+        db.execute('CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)')
+        db.execute('INSERT INTO threads VALUES (?, ?)', ('rename', 'Original generated title'))
+    assert wt.session('codex:rename').title == 'Original generated title'
+    write_jsonl(codex / 'session_index.jsonl',
+                {'id': 'rename', 'thread_name': 'Old name'},
+                {'id': 'rename', 'thread_name': 'New name'})
+    assert wt.session('codex:rename').title == 'New name'
